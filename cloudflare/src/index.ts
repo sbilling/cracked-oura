@@ -266,40 +266,116 @@ export default {
         const now = Date.now();
         let inserted = 0;
 
-        // Maintain exact hardware ring boot epoch (ms) so cross-midnight events get their true day_key
+        // Maintain hardware ring boot epoch (ms), advancing cleanly across battery-death / 0x41 reboots
+        // (Oura Ring 4 persists ring_ts across power-off, pausing while dead and emitting 0x41 on wake).
         const existingStatus = await env.DB.prepare('SELECT ring_boot_ms FROM ring_status WHERE ring_id = ?')
           .bind(ringId)
           .first<{ ring_boot_ms: number | null }>();
-        let ringBootMs: number | null =
+        const prevBootMs: number | null =
           existingStatus?.ring_boot_ms != null && existingStatus.ring_boot_ms > 0
             ? Number(existingStatus.ring_boot_ms)
             : null;
+        let ringBootMs: number | null = prevBootMs;
 
         if (Array.isArray(body.events) && body.events.length > 0) {
+          // Detect any 0x41 (Ring Boot / power-on) markers inside this sync batch
+          const bootRingTsList = body.events
+            .filter((e) => e.tag.toLowerCase() === '0x41' && e.ringTs > 0)
+            .map((e) => e.ringTs)
+            .sort((a, b) => a - b);
+          const firstBootRingTs = bootRingTsList.length > 0 ? bootRingTsList[0] : null;
+          const lastBootRingTs = bootRingTsList.length > 0 ? bootRingTsList[bootRingTsList.length - 1] : null;
+
+          // Compute the batch's anchor boot epoch (from post-boot events if a 0x41 reboot is present)
+          let batchBootMs: number | null = null;
           for (const e of body.events) {
             if (e.ringTs > 0 && Number.isFinite(e.eventTimeMs) && e.eventTimeMs > 0) {
+              if (lastBootRingTs !== null && e.ringTs < lastBootRingTs) continue;
               const candidate = e.eventTimeMs - e.ringTs * 100;
-              // Guard against clock jump if ring ever rebooted (candidate > ringBootMs + 60s -> keep min)
-              if (ringBootMs === null || candidate < ringBootMs) {
-                ringBootMs = candidate;
+              if (batchBootMs === null || candidate < batchBootMs) {
+                batchBootMs = candidate;
+              }
+            }
+          }
+          if (batchBootMs === null) {
+            for (const e of body.events) {
+              if (e.ringTs > 0 && Number.isFinite(e.eventTimeMs) && e.eventTimeMs > 0) {
+                const candidate = e.eventTimeMs - e.ringTs * 100;
+                if (batchBootMs === null || candidate < batchBootMs) {
+                  batchBootMs = candidate;
+                }
               }
             }
           }
 
-          // Batch in chunks of 80 statements for D1
-          const stmt = env.DB.prepare(
-            'INSERT OR IGNORE INTO ring_events (ring_id, tag, ring_ts, event_time_ms, day_key, hex) VALUES (?, ?, ?, ?, ?, ?)'
-          );
-          for (let i = 0; i < body.events.length; i += 80) {
-            const slice = body.events.slice(i, i + 80);
-            const batch = slice.map((e) => {
-              const trueMs = ringBootMs !== null && e.ringTs > 0 ? ringBootMs + e.ringTs * 100 : e.eventTimeMs;
-              const trueDayKey = ringBootMs !== null && e.ringTs > 0
+          // Decide whether this batch starts a new boot epoch or continues the previous one
+          let splitAtBootTs: number | null = null;
+          if (batchBootMs !== null) {
+            if (prevBootMs === null) {
+              ringBootMs = batchBootMs;
+            } else if (firstBootRingTs !== null && Math.abs(batchBootMs - prevBootMs) > 60_000) {
+              // Confirmed ring power-off/reboot with >60s downtime:
+              // Pre-0x41 events belong to prevBootMs; post-0x41 events belong to batchBootMs.
+              splitAtBootTs = firstBootRingTs;
+              ringBootMs = batchBootMs;
+            } else if (Math.abs(batchBootMs - prevBootMs) > 10 * 60_000) {
+              // Clock epoch shifted >10 min even without 0x41 in this batch (e.g. chunked sync or reset)
+              ringBootMs = batchBootMs;
+            } else if (batchBootMs < prevBootMs) {
+              // Tighten anchor within the same continuous boot session
+              ringBootMs = batchBootMs;
+            } else {
+              // Within 0..10 min of prevBootMs (normal minor sync-age jitter): keep existing anchor
+              ringBootMs = prevBootMs;
+            }
+          }
+
+          // Multi-row INSERT (15 rows x 6 params = 90 <= D1's 100-param SQL limit), 20 statements per batch = 300 rows/batch
+          const ROWS_PER_STMT = 15;
+          const STMTS_PER_BATCH = 20;
+          const preparedEvents = body.events.map((e) => {
+            let trueMs: number;
+            if (e.ringTs > 0 && ringBootMs !== null) {
+              const usePrevEpoch =
+                splitAtBootTs !== null &&
+                prevBootMs !== null &&
+                e.ringTs < splitAtBootTs &&
+                prevBootMs + e.ringTs * 100 <= now + 5 * 60_000;
+              const epochBoot = usePrevEpoch ? prevBootMs : ringBootMs;
+              trueMs = Math.round(epochBoot + e.ringTs * 100);
+            } else {
+              trueMs = Math.round(e.eventTimeMs);
+            }
+            const trueDayKey =
+              e.ringTs > 0 && ringBootMs !== null
                 ? utcOrOffsetDate(tzOffsetMin, trueMs)
                 : e.dayKey;
-              return stmt.bind(ringId, e.tag, e.ringTs, e.eventTimeMs, trueDayKey, e.hex.toLowerCase());
-            });
-            const results = await env.DB.batch(batch);
+            return {
+              tag: e.tag,
+              ringTs: e.ringTs,
+              eventTimeMs: trueMs,
+              dayKey: trueDayKey,
+              hex: e.hex.toLowerCase(),
+            };
+          });
+
+          const stmts: D1PreparedStatement[] = [];
+          for (let i = 0; i < preparedEvents.length; i += ROWS_PER_STMT) {
+            const chunk = preparedEvents.slice(i, i + ROWS_PER_STMT);
+            const placeholders = chunk.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
+            const binds: Array<string | number> = [];
+            for (const ev of chunk) {
+              binds.push(ringId, ev.tag, ev.ringTs, ev.eventTimeMs, ev.dayKey, ev.hex);
+            }
+            stmts.push(
+              env.DB.prepare(
+                `INSERT OR IGNORE INTO ring_events (ring_id, tag, ring_ts, event_time_ms, day_key, hex) VALUES ${placeholders}`
+              ).bind(...binds)
+            );
+          }
+
+          for (let i = 0; i < stmts.length; i += STMTS_PER_BATCH) {
+            const results = await env.DB.batch(stmts.slice(i, i + STMTS_PER_BATCH));
             for (const r of results) {
               inserted += r.meta?.changes || 0;
             }

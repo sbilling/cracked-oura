@@ -209,22 +209,22 @@ export function decodeDaySummary(
   const sleepWindowStartMs = selectedMidnightMs - 6 * 3600000; // 6:00 PM previous evening
   const sleepWindowEndMs = selectedMidnightMs + 15 * 3600000;  // 3:00 PM selected day
 
-  // Reconstruct true hardware-clock occurrence timestamps from ring_ts (100ms decisecond ticks).
-  // event_time_ms is the BLE sync arrival time (>= true occurrence time), so the minimum
-  // (event_time_ms - ring_ts * 100) across valid rows anchors the exact ring boot epoch.
-  let ringBootMs: number | null =
+  // Each row in D1 stores its epoch-corrected hardware occurrence timestamp in event_time_ms
+  // (resolved across ring power-off / 0x41 reboots at ingest time). Only fall back to legacy
+  // single-epoch ringBootMs reconstruction if a row lacks a valid event_time_ms.
+  const legacyRingBootMs: number | null =
     typeof options?.ringBootMs === 'number' && Number.isFinite(options.ringBootMs) && options.ringBootMs > 0
       ? options.ringBootMs
       : null;
-  const allClockRows = options?.prevEveningRows ? [...options.prevEveningRows, ...rows] : rows;
-  for (const r of allClockRows) {
-    if (r.ring_ts > 0 && Number.isFinite(r.event_time_ms) && r.event_time_ms > 0) {
-      const candidate = r.event_time_ms - r.ring_ts * 100;
-      if (ringBootMs === null || candidate < ringBootMs) {
-        ringBootMs = candidate;
-      }
+  const resolveEventMs = (row: RawEventRow): number => {
+    if (Number.isFinite(row.event_time_ms) && row.event_time_ms > 0) {
+      return row.event_time_ms;
     }
-  }
+    if (legacyRingBootMs !== null && row.ring_ts > 0) {
+      return legacyRingBootMs + row.ring_ts * 100;
+    }
+    return row.event_time_ms;
+  };
 
   // Seed overnight sleep streams with previous evening's sleep packets (>= 6:00 PM prev day)
   if (options?.prevEveningRows && options.prevEveningRows.length > 0) {
@@ -233,9 +233,7 @@ export function decodeDaySummary(
       if (bytes.length < 6) continue;
       const tag = bytes[0];
       const payload = bytes.subarray(6);
-      const eventMs = ringBootMs !== null && row.ring_ts > 0
-        ? ringBootMs + row.ring_ts * 100
-        : row.event_time_ms;
+      const eventMs = resolveEventMs(row);
       if (eventMs < sleepWindowStartMs || eventMs >= selectedMidnightMs) continue;
 
       if (tag === 0x5d && payload.length >= 2 && payload.length % 2 === 0) {
@@ -276,9 +274,7 @@ export function decodeDaySummary(
     if (bytes.length < 6) continue;
     const tag = bytes[0];
     const payload = bytes.subarray(6);
-    const eventMs = ringBootMs !== null && row.ring_ts > 0
-      ? ringBootMs + row.ring_ts * 100
-      : row.event_time_ms;
+    const eventMs = resolveEventMs(row);
 
     if (tag === 0x45 && payload.length >= 2) {
       // ASCII state-transition events (e.g. "chg. stopped", "hr enable", "orientation")
@@ -776,7 +772,7 @@ export function decodeDaySummary(
   const eveningSleepStart = (() => {
     const eve = rows
       .filter((r) => r.tag === '0x6a')
-      .map((r) => (ringBootMs !== null && r.ring_ts > 0 ? ringBootMs + r.ring_ts * 100 : r.event_time_ms))
+      .map((r) => resolveEventMs(r))
       .filter((ms) => ms >= selectedMidnightMs + 20 * 3600000)
       .sort((a, b) => a - b);
     return eve.length >= 20 ? eve[0] : null;
@@ -883,7 +879,7 @@ export function decodeDaySummary(
   const isTodaySelected = nowMs >= selectedMidnightMs && nowMs < selectedMidnightMs + 86400000;
   const dayEndMs = isTodaySelected ? nowMs : selectedMidnightMs + 86400000;
   const firstEventMs = rows.length > 0
-    ? Math.min(...rows.map((r) => (ringBootMs !== null && r.ring_ts > 0 ? ringBootMs + r.ring_ts * 100 : r.event_time_ms)))
+    ? Math.min(...rows.map((r) => resolveEventMs(r)))
     : selectedMidnightMs;
   // If data for this day starts > 2 hours after midnight (e.g. first setup day Dec 13 at 2:30pm), don't credit pre-wear hours
   const effectiveStartMs = firstEventMs - selectedMidnightMs > 2 * 3600000 ? firstEventMs : selectedMidnightMs;
