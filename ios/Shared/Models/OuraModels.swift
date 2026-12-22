@@ -324,6 +324,8 @@ public struct HeartRateSummary: Codable, Equatable, Sendable {
     public let latest: Int
     public let resting: Int?
     public let avg: Int
+    public let awakeAvg: Int?
+    public let sleepAvg: Int?
     public let min: Int
     public let max: Int
     public let beatCount: Int
@@ -331,7 +333,7 @@ public struct HeartRateSummary: Codable, Equatable, Sendable {
 }
 
 public struct HeartRatePoint: Codable, Equatable, Identifiable, Sendable {
-    public var id: Int { ringTs }
+    public var id: Double { ts }
     public let ringTs: Int
     public let ts: Double
     public let bpm: Int

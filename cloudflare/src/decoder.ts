@@ -416,7 +416,8 @@ export function decodeDaySummary(
         const rmssd = payload[i + 1];
         if (bpm > 25 && bpm < 230) {
           allHrBpms.push(bpm);
-          hrSeries.push({ ringTs: row.ring_ts, ts: sampleMs, bpm, min: bpm, max: bpm, beats: 1 });
+          const sampleRingTs = Math.max(0, row.ring_ts - (pairCount - 1 - pairIdx) * 3000);
+          hrSeries.push({ ringTs: sampleRingTs, ts: sampleMs, bpm, min: bpm, max: bpm, beats: 1 });
           if (rmssd > 0 && rmssd < 250 && sampleMs <= sleepWindowEndMs) {
             overnightVitals.push({ ts: sampleMs, bpm, hrv: rmssd });
           }
@@ -836,6 +837,39 @@ export function decodeDaySummary(
   const sleepAvgHr = bucketAvg(sleep5mBuckets);
   const cleanRestingHr = sleep?.lowestHrBpm ?? restingHr;
 
+  // Full-day 1-minute aggregated HR series so dashboard & detail scrubber cover 00:00 -> now without truncation
+  const hr1mMap = new Map<number, { ringTs: number; ts: number; weightedSum: number; beats: number; min: number; max: number }>();
+  for (const pt of cleanHrSeries) {
+    const minKey = Math.floor(pt.ts / 60000);
+    const w = Math.max(1, pt.beats);
+    const cur = hr1mMap.get(minKey);
+    if (!cur) {
+      hr1mMap.set(minKey, {
+        ringTs: pt.ringTs,
+        ts: minKey * 60000 + 30000,
+        weightedSum: pt.bpm * w,
+        beats: w,
+        min: pt.min,
+        max: pt.max,
+      });
+    } else {
+      cur.weightedSum += pt.bpm * w;
+      cur.beats += w;
+      if (pt.min < cur.min) cur.min = pt.min;
+      if (pt.max > cur.max) cur.max = pt.max;
+    }
+  }
+  const fullDayHrSeries = Array.from(hr1mMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, v]) => ({
+      ringTs: v.ringTs,
+      ts: v.ts,
+      bpm: Math.round(v.weightedSum / v.beats),
+      min: v.min,
+      max: v.max,
+      beats: v.beats,
+    }));
+
   const cleanHeartRate = cleanHrSeries.length > 0
     ? {
         latest: cleanHrSeries[cleanHrSeries.length - 1].bpm,
@@ -846,7 +880,7 @@ export function decodeDaySummary(
         min: Math.min(...cleanHrSeries.map((p) => p.bpm)),
         max: Math.max(...cleanHrSeries.map((p) => p.bpm)),
         beatCount: cleanHrSeries.reduce((s, p) => s + p.beats, 0),
-        series: full ? cleanHrSeries : cleanHrSeries.slice(-160),
+        series: full ? cleanHrSeries : fullDayHrSeries,
       }
     : heartRate;
 

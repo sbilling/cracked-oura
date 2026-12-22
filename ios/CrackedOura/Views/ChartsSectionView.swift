@@ -3,16 +3,14 @@ import SwiftUI
 
 // MARK: - Bucketed Chart Models
 
-private struct HeartRateBucket: Identifiable, Equatable {
-    let id: TimeInterval
-    let startDate: Date
-    let endDate: Date
-    let avgBpm: Int
-    let minBpm: Int
-    let maxBpm: Int
+private struct HeartRateTimelinePoint: Identifiable, Equatable {
+    let id: Double
+    let date: Date
+    let bpm: Int
+    let min: Int
+    let max: Int
     let beats: Int
-
-    var midDate: Date { startDate.addingTimeInterval(endDate.timeIntervalSince(startDate) / 2) }
+    let segment: Int
 }
 
 private struct MotionBucket: Identifiable, Equatable {
@@ -60,35 +58,37 @@ struct ChartsSectionView: View {
     let showResolutionHeader: Bool
     let onScrubTick: () -> Void
 
-    @State private var selectedHrBucket: HeartRateBucket?
     @State private var selectedMotionBucket: MotionBucket?
     @State private var selectedTempBucket: TempBucket?
     @State private var selectedSleepPoint: SleepHypnogramPoint?
 
     private var bucketSec: TimeInterval { TimeInterval(bucketMinutes * 60) }
 
-    private var hrBuckets: [HeartRateBucket] {
+    private var hrTimeline: [HeartRateTimelinePoint] {
         guard let series = summary.heartRate?.series, !series.isEmpty else { return [] }
-        let grouped = Dictionary(grouping: series) { pt -> TimeInterval in
-            floor(pt.date.timeIntervalSince1970 / bucketSec) * bucketSec
-        }
-        return grouped.keys.sorted().compactMap { startTs in
-            guard let items = grouped[startTs], !items.isEmpty else { return nil }
-            let totalBeats = items.reduce(0) { $0 + max(1, $1.beats) }
-            let weighted = items.reduce(0) { $0 + $1.bpm * max(1, $1.beats) }
-            let avg = Int((Double(weighted) / Double(max(1, totalBeats))).rounded())
-            let minV = items.map(\.min).min() ?? avg
-            let maxV = items.map(\.max).max() ?? avg
-            return HeartRateBucket(
-                id: startTs,
-                startDate: Date(timeIntervalSince1970: startTs),
-                endDate: Date(timeIntervalSince1970: startTs + bucketSec),
-                avgBpm: avg,
-                minBpm: minV,
-                maxBpm: maxV,
-                beats: totalBeats
+        let sorted = series.sorted { $0.ts < $1.ts }
+        var result: [HeartRateTimelinePoint] = []
+        result.reserveCapacity(sorted.count)
+        var segment = 0
+        var prevTs: Double? = nil
+        for pt in sorted {
+            if let prev = prevTs, pt.ts - prev > 25 * 60 * 1000 {
+                segment += 1
+            }
+            result.append(
+                HeartRateTimelinePoint(
+                    id: pt.ts,
+                    date: pt.date,
+                    bpm: pt.bpm,
+                    min: pt.min,
+                    max: pt.max,
+                    beats: pt.beats,
+                    segment: segment
+                )
             )
+            prevTs = pt.ts
         }
+        return result
     }
 
     private var motionBuckets: [MotionBucket] {
@@ -177,7 +177,6 @@ struct ChartsSectionView: View {
                         guard bucketMinutes != mins else { return }
                         withAnimation(.snappy(duration: 0.25)) {
                             bucketMinutes = mins
-                            selectedHrBucket = nil
                             selectedMotionBucket = nil
                             selectedTempBucket = nil
                         }
@@ -205,37 +204,48 @@ struct ChartsSectionView: View {
         .padding(.horizontal, 2)
     }
 
-    // MARK: - 1. Heart Rate Timeline (Min-Max Envelope + Smooth Avg)
+    // MARK: - 1. Heart Rate Timeline (Full-Day Continuous Preview — Tap to Scrub)
 
     private var heartRateCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let points = hrTimeline
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Heart Rate")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
                 Spacer()
-                if let b = selectedHrBucket {
-                    Text("\(b.avgBpm) bpm (\(b.minBpm)–\(b.maxBpm)) · \(b.startDate.formatted(date: .omitted, time: .shortened))")
-                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(Theme.rose)
-                        .lineLimit(1)
-                } else if let hr = summary.heartRate {
-                    Text("Avg \(hr.avg) · Peak \(hr.max) bpm")
-                        .font(.system(size: 12.5).monospacedDigit())
-                        .foregroundStyle(Theme.textMuted)
+                if let hr = summary.heartRate {
+                    HStack(spacing: 5) {
+                        Text("Avg \(hr.avg) · Peak \(hr.max) bpm")
+                            .font(.system(size: 12.5).monospacedDigit())
+                            .foregroundStyle(Theme.textMuted)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Theme.textFaint)
+                    }
                 }
             }
 
-            let buckets = hrBuckets
-            if !buckets.isEmpty {
-                let minVal = max(35, ((buckets.map(\.minBpm).min() ?? 50) - 8) / 10 * 10)
-                let maxVal = min(210, ((buckets.map(\.maxBpm).max() ?? 120) + 12) / 10 * 10)
-                let hrDomainMin = buckets.first?.startDate ?? Date()
-                let hrDomainMax = buckets.last?.endDate ?? Date()
+            if !points.isEmpty {
+                let minVal = max(35, ((points.map(\.min).min() ?? 50) - 8) / 10 * 10)
+                let maxVal = min(210, ((points.map(\.max).max() ?? 120) + 12) / 10 * 10)
+                let hrDomainMin = points.first?.date ?? Date()
+                let hrDomainMax = max(hrDomainMin.addingTimeInterval(600), points.last?.date ?? Date())
                 let visibleActivities = (summary.activities ?? []).filter { $0.endDate >= hrDomainMin && $0.startDate <= hrDomainMax }
                 let visibleDetected = (summary.detectedActivities ?? []).filter { $0.endDate >= hrDomainMin && $0.startDate <= hrDomainMax }
+                let segmentCounts = Dictionary(grouping: points, by: \.segment).mapValues(\.count)
 
                 Chart {
+                    if let sl = summary.sleep, let bed = sl.bedtimeDate, let wake = sl.wakeDate,
+                       wake >= hrDomainMin && bed <= hrDomainMax {
+                        RectangleMark(
+                            xStart: .value("Start", max(hrDomainMin, bed)),
+                            xEnd: .value("End", min(hrDomainMax, wake))
+                        )
+                        .foregroundStyle(Theme.blue.opacity(0.07))
+                    }
+
                     ForEach(visibleDetected) { cand in
                         RectangleMark(
                             xStart: .value("Start", max(hrDomainMin, cand.startDate)),
@@ -262,33 +272,39 @@ struct ChartsSectionView: View {
                         }
                     }
 
-                    ForEach(buckets) { b in
-                        AreaMark(
-                            x: .value("Time", b.midDate),
-                            yStart: .value("Min", b.minBpm),
-                            yEnd: .value("Max", b.maxBpm)
-                        )
-                        .interpolationMethod(.catmullRom)
-                        .foregroundStyle(Theme.rose.opacity(0.14))
+                    if let rhr = summary.heartRate?.resting {
+                        RuleMark(y: .value("Resting", rhr))
+                            .lineStyle(StrokeStyle(lineWidth: 0.9, dash: [4, 4]))
+                            .foregroundStyle(Theme.textFaint.opacity(0.7))
+                    }
 
-                        LineMark(
-                            x: .value("Time", b.midDate),
-                            y: .value("Avg", b.avgBpm)
-                        )
-                        .interpolationMethod(.catmullRom)
-                        .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                        .foregroundStyle(Theme.rose)
+                    ForEach(points) { pt in
+                        if (segmentCounts[pt.segment] ?? 0) >= 2 {
+                            AreaMark(
+                                x: .value("Time", pt.date),
+                                yStart: .value("Min", pt.min),
+                                yEnd: .value("Max", pt.max),
+                                series: .value("Segment", pt.segment)
+                            )
+                            .interpolationMethod(.monotone)
+                            .foregroundStyle(Theme.rose.opacity(0.13))
 
-                        if let sel = selectedHrBucket, sel.id == b.id {
-                            RuleMark(x: .value("Time", b.midDate))
-                                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                                .foregroundStyle(Theme.rose.opacity(0.5))
-                            PointMark(x: .value("Time", b.midDate), y: .value("Avg", b.avgBpm))
-                                .symbolSize(64)
+                            LineMark(
+                                x: .value("Time", pt.date),
+                                y: .value("BPM", pt.bpm),
+                                series: .value("Segment", pt.segment)
+                            )
+                            .interpolationMethod(.monotone)
+                            .lineStyle(StrokeStyle(lineWidth: 1.9, lineCap: .round))
+                            .foregroundStyle(Theme.rose)
+                        } else {
+                            PointMark(x: .value("Time", pt.date), y: .value("BPM", pt.bpm))
+                                .symbolSize(24)
                                 .foregroundStyle(Theme.rose)
                         }
                     }
                 }
+                .chartXScale(domain: hrDomainMin...hrDomainMax)
                 .chartYScale(domain: minVal...max(minVal + 20, maxVal))
                 .chartYAxisLabel("BPM", position: .leading)
                 .chartYAxis {
@@ -307,31 +323,17 @@ struct ChartsSectionView: View {
                             .foregroundStyle(Theme.textMuted)
                     }
                 }
-                .chartOverlay { proxy in
-                    GeometryReader { geo in
-                        Rectangle().fill(.clear).contentShape(Rectangle())
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { value in
-                                        guard let plotFrame = proxy.plotFrame else { return }
-                                        let xPos = value.location.x - geo[plotFrame].origin.x
-                                        if let date: Date = proxy.value(atX: xPos),
-                                           let nearest = buckets.min(by: { abs($0.midDate.timeIntervalSince(date)) < abs($1.midDate.timeIntervalSince(date)) }) {
-                                            if selectedHrBucket?.id != nearest.id {
-                                                selectedHrBucket = nearest
-                                                onScrubTick()
-                                            }
-                                        }
-                                    }
-                                    .onEnded { _ in selectedHrBucket = nil }
-                            )
-                    }
-                }
                 .frame(height: 185)
 
-                Text("\(bucketMinutes)-min blocks · shaded min–max range")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.textFaint)
+                HStack {
+                    Text("Full day · 1-min timeline")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textFaint)
+                    Spacer()
+                    Text("Tap to scrub full day")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.rose.opacity(0.85))
+                }
             } else {
                 emptyChartPlaceholder("Heart rate readings appear automatically as your ring samples optical PPG.")
             }

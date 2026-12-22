@@ -14,7 +14,7 @@ struct DashboardView: View {
     ]
 
     private var firstTimelineChartSection: DashboardSectionID? {
-        layout.visibleSections.first { $0 == .heartRateChart || $0 == .effortChart || $0 == .tempChart }
+        layout.visibleSections.first { $0 == .effortChart || $0 == .tempChart }
     }
 
     var body: some View {
@@ -54,6 +54,10 @@ struct DashboardView: View {
                     ReadinessDetailView(summary: store.summary)
                 } else if dest == "sleep" {
                     SleepDetailView(summary: store.summary) {
+                        Task { await HapticsClient.liveValue.selectionTick() }
+                    }
+                } else if dest == "heartRate" {
+                    HeartRateDetailView(summary: store.summary) {
                         Task { await HapticsClient.liveValue.selectionTick() }
                     }
                 }
@@ -119,7 +123,19 @@ struct DashboardView: View {
                 }
             }
             .buttonStyle(.plain)
-        case .heartRateChart, .effortChart, .tempChart:
+        case .heartRateChart:
+            NavigationLink(value: "heartRate") {
+                ChartsSectionView(
+                    section: .heartRateChart,
+                    summary: store.summary,
+                    bucketMinutes: $bucketMinutes,
+                    showResolutionHeader: false
+                ) {
+                    Task { await HapticsClient.liveValue.selectionTick() }
+                }
+            }
+            .buttonStyle(.plain)
+        case .effortChart, .tempChart:
             ChartsSectionView(
                 section: section,
                 summary: store.summary,
@@ -611,15 +627,19 @@ struct DashboardView: View {
             .buttonStyle(.plain)
 
         case .restingHR:
-            kpiCard(
-                label: "RESTING HR",
-                chip: store.summary.heartRate.map { "\($0.min)–\($0.max)" } ?? "—",
-                chipColor: Theme.rose,
-                chipBg: Theme.roseSoft,
-                value: (store.summary.heartRate?.resting ?? store.summary.heartRate?.min).map { "\($0)" } ?? "—",
-                unit: "bpm",
-                sub: store.summary.heartRate.map { "Latest \($0.latest) · Avg \($0.avg)" } ?? "Sampling PPG"
-            )
+            NavigationLink(value: "heartRate") {
+                kpiCard(
+                    label: "RESTING HR",
+                    chip: store.summary.heartRate.map { "\($0.min)–\($0.max)" } ?? "—",
+                    chipColor: Theme.rose,
+                    chipBg: Theme.roseSoft,
+                    value: (store.summary.heartRate?.resting ?? store.summary.heartRate?.min).map { "\($0)" } ?? "—",
+                    unit: "bpm",
+                    sub: store.summary.heartRate.map { "Latest \($0.latest) · Avg \($0.avg)" } ?? "Sampling PPG",
+                    showChevron: true
+                )
+            }
+            .buttonStyle(.plain)
 
         case .hrv:
             kpiCard(

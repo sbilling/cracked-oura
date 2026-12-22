@@ -955,6 +955,643 @@ struct SleepDetailView: View {
     }
 }
 
+// MARK: - Heart Rate Detail View (Full-Day Scrubbable Timeline)
+
+struct HeartRateDetailView: View {
+    let summary: DaySummary
+    let onScrubTick: () -> Void
+
+    private enum RangeFilter: String, CaseIterable, Identifiable {
+        case fullDay = "Full Day"
+        case awake = "Awake"
+        case sleep = "Sleep"
+        var id: String { rawValue }
+    }
+
+    private struct TimelinePoint: Identifiable, Equatable {
+        let id: Double
+        let date: Date
+        let bpm: Int
+        let min: Int
+        let max: Int
+        let beats: Int
+        let segment: Int
+    }
+
+    private struct HourBucket: Identifiable, Equatable {
+        let id: Int // hour start epoch sec
+        let hourDate: Date
+        let avgBpm: Int
+        let minBpm: Int
+        let maxBpm: Int
+        let peakPoint: TimelinePoint
+        let isSleepHour: Bool
+    }
+
+    @State private var rangeFilter: RangeFilter = .fullDay
+    @State private var scrubbedPoint: TimelinePoint?
+
+    private var hr: HeartRateSummary? { summary.heartRate }
+    private var maxHrEst: Double { Double(summary.dayStrain?.breakdown?.maxHrEst ?? 186) }
+    private var zoneRhr: Double { Double(hr?.resting ?? hr?.min ?? 52) }
+    private var hrr: Double { max(60.0, maxHrEst - zoneRhr) }
+
+    private var hasSleepWindow: Bool {
+        summary.sleep?.bedtimeDate != nil && summary.sleep?.wakeDate != nil
+    }
+
+    private var availableFilters: [RangeFilter] {
+        hasSleepWindow ? [.fullDay, .awake, .sleep] : [.fullDay]
+    }
+
+    private func isInSleep(_ date: Date) -> Bool {
+        if let bed = summary.sleep?.bedtimeDate, let wake = summary.sleep?.wakeDate,
+           date >= bed && date <= wake {
+            return true
+        }
+        return false
+    }
+
+    private func matchingActivity(for date: Date) -> ConfirmedActivity? {
+        (summary.activities ?? []).first { date >= $0.startDate && date <= $0.endDate }
+    }
+
+    private var filteredPoints: [TimelinePoint] {
+        guard let raw = hr?.series, !raw.isEmpty else { return [] }
+        let sorted = raw.sorted { $0.ts < $1.ts }
+        let filtered: [HeartRatePoint]
+        switch rangeFilter {
+        case .fullDay:
+            filtered = sorted
+        case .sleep:
+            filtered = sorted.filter { isInSleep($0.date) }
+        case .awake:
+            filtered = sorted.filter { !isInSleep($0.date) }
+        }
+
+        var out: [TimelinePoint] = []
+        out.reserveCapacity(filtered.count)
+        var seg = 0
+        var prevTs: Double? = nil
+        for pt in filtered {
+            if let prev = prevTs, pt.ts - prev > 25 * 60 * 1000 {
+                seg += 1
+            }
+            out.append(
+                TimelinePoint(
+                    id: pt.ts,
+                    date: pt.date,
+                    bpm: pt.bpm,
+                    min: pt.min,
+                    max: pt.max,
+                    beats: pt.beats,
+                    segment: seg
+                )
+            )
+            prevTs = pt.ts
+        }
+        return out
+    }
+
+    private var hourlyBuckets: [HourBucket] {
+        let pts = filteredPoints
+        guard !pts.isEmpty else { return [] }
+        let cal = Calendar.current
+        let grouped = Dictionary(grouping: pts) { pt -> Int in
+            let comps = cal.dateComponents([.year, .month, .day, .hour], from: pt.date)
+            let start = cal.date(from: comps) ?? pt.date
+            return Int(start.timeIntervalSince1970)
+        }
+        return grouped.keys.sorted().compactMap { key in
+            guard let items = grouped[key], !items.isEmpty else { return nil }
+            let totalW = items.reduce(0) { $0 + max(1, $1.beats) }
+            let weighted = items.reduce(0) { $0 + $1.bpm * max(1, $1.beats) }
+            let avg = Int((Double(weighted) / Double(max(1, totalW))).rounded())
+            let minV = items.map(\.min).min() ?? avg
+            let maxV = items.map(\.max).max() ?? avg
+            let peak = items.max(by: { $0.bpm < $1.bpm }) ?? items[0]
+            let sleepCount = items.filter { isInSleep($0.date) }.count
+            return HourBucket(
+                id: key,
+                hourDate: Date(timeIntervalSince1970: TimeInterval(key)),
+                avgBpm: avg,
+                minBpm: minV,
+                maxBpm: maxV,
+                peakPoint: peak,
+                isSleepHour: sleepCount > items.count / 2
+            )
+        }
+    }
+
+    private func contextBadge(for pt: TimelinePoint) -> (label: String, fg: Color, bg: Color) {
+        if let act = matchingActivity(for: pt.date) {
+            let opt = ActivityTypeOption.forType(act.activityType)
+            return ("\(opt.emoji) \(act.title)", Color.indigo, Color.indigo.opacity(0.12))
+        }
+        if isInSleep(pt.date) {
+            return ("Sleep", Theme.blue, Theme.blueSoft)
+        }
+        let pct = (Double(pt.bpm) - zoneRhr) / hrr
+        if pct >= 0.85 { return ("Z5 VO2 Max", Theme.rose, Theme.roseSoft) }
+        if pct >= 0.70 { return ("Z4 Threshold", Color(red: 0.96, green: 0.35, blue: 0.25), Theme.roseSoft) }
+        if pct >= 0.60 { return ("Z3 Tempo", Theme.amber, Theme.amberSoft) }
+        if pct >= 0.50 { return ("Z2 Aerobic", Theme.emerald, Theme.emeraldSoft) }
+        return ("Z1 Rest", Theme.textMuted, Theme.surfaceSubtle)
+    }
+
+    var body: some View {
+        ZStack {
+            Theme.canvas.ignoresSafeArea()
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 16) {
+                    if let hr {
+                        if availableFilters.count > 1 {
+                            filterPicker
+                        }
+                        scrubTimelineCard(hr)
+                        vitalsBreakdownCard(hr)
+                        if let breakdown = summary.dayStrain?.breakdown {
+                            hrZonesCard(breakdown)
+                        }
+                        if !hourlyBuckets.isEmpty {
+                            hourlyBreakdownCard
+                        }
+                    } else {
+                        Text("Heart rate readings appear automatically as your ring samples optical PPG throughout the day and night.")
+                            .font(.system(size: 14))
+                            .foregroundStyle(Theme.textMuted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .editorialCard()
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .padding(.bottom, 40)
+            }
+        }
+        .navigationTitle("Heart Rate")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var filterPicker: some View {
+        HStack(spacing: 4) {
+            ForEach(availableFilters) { filter in
+                Button {
+                    guard rangeFilter != filter else { return }
+                    withAnimation(.snappy(duration: 0.22)) {
+                        rangeFilter = filter
+                        scrubbedPoint = nil
+                    }
+                    onScrubTick()
+                } label: {
+                    Text(filter.rawValue)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(rangeFilter == filter ? Theme.surface : Theme.textMuted)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(
+                            Capsule().fill(rangeFilter == filter ? Theme.textPrimary : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(
+            Capsule()
+                .fill(Theme.surface)
+                .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 1))
+        )
+    }
+
+    private func scrubTimelineCard(_ hr: HeartRateSummary) -> some View {
+        let points = filteredPoints
+        let segmentCounts = Dictionary(grouping: points, by: \.segment).mapValues(\.count)
+
+        let windowMinBpm = points.map(\.min).min() ?? hr.min
+        let windowMaxBpm = points.map(\.max).max() ?? hr.max
+        let windowAvgBpm: Int = {
+            guard !points.isEmpty else { return hr.avg }
+            let sum = points.reduce(0) { $0 + $1.bpm }
+            return Int((Double(sum) / Double(points.count)).rounded())
+        }()
+
+        let yMin = max(35, (windowMinBpm - 8) / 10 * 10)
+        let yMax = min(215, (windowMaxBpm + 14) / 10 * 10)
+        let domainMin = points.first?.date ?? Date()
+        let domainMax = max(domainMin.addingTimeInterval(600), points.last?.date ?? Date())
+
+        let visibleActivities = (summary.activities ?? []).filter { $0.endDate >= domainMin && $0.startDate <= domainMax }
+        let visibleDetected = (summary.detectedActivities ?? []).filter { $0.endDate >= domainMin && $0.startDate <= domainMax }
+
+        return VStack(alignment: .leading, spacing: 14) {
+            // Fixed-height live readout header (zero layout shift during scrubbing)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center) {
+                    if let sel = scrubbedPoint {
+                        let badge = contextBadge(for: sel)
+                        Text(sel.date.formatted(date: .omitted, time: .shortened))
+                            .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Theme.rose)
+                        Spacer()
+                        Text(badge.label)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(badge.fg)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule().fill(badge.bg))
+                    } else {
+                        Text(rangeFilter == .fullDay ? "FULL DAY RANGE" : "\(rangeFilter.rawValue.uppercased()) RANGE")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .tracking(0.6)
+                            .foregroundStyle(Theme.textMuted)
+                        Spacer()
+                        Text("Drag to scrub")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Theme.textFaint)
+                    }
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if let sel = scrubbedPoint {
+                        Text("\(sel.bpm)")
+                            .font(.system(size: 36, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("bpm")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Theme.textMuted)
+                        Spacer()
+                        if sel.min != sel.max {
+                            Text("Range \(sel.min)–\(sel.max) bpm")
+                                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(Theme.textMuted)
+                        } else {
+                            Text("\(sel.beats) \(sel.beats == 1 ? "sample" : "beats")")
+                                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(Theme.textMuted)
+                        }
+                    } else {
+                        Text("\(windowMinBpm)–\(windowMaxBpm)")
+                            .font(.system(size: 36, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("bpm")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Theme.textMuted)
+                        Spacer()
+                        Text("Avg \(windowAvgBpm) bpm")
+                            .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Theme.rose)
+                    }
+                }
+            }
+            .frame(height: 68, alignment: .topLeading)
+
+            if !points.isEmpty {
+                Chart {
+                    if rangeFilter != .awake,
+                       let sl = summary.sleep, let bed = sl.bedtimeDate, let wake = sl.wakeDate,
+                       wake >= domainMin && bed <= domainMax {
+                        RectangleMark(
+                            xStart: .value("Start", max(domainMin, bed)),
+                            xEnd: .value("End", min(domainMax, wake))
+                        )
+                        .foregroundStyle(Theme.blue.opacity(0.08))
+                    }
+
+                    ForEach(visibleDetected) { cand in
+                        RectangleMark(
+                            xStart: .value("Start", max(domainMin, cand.startDate)),
+                            xEnd: .value("End", min(domainMax, cand.endDate))
+                        )
+                        .foregroundStyle(Theme.amber.opacity(0.11))
+                    }
+
+                    ForEach(visibleActivities) { act in
+                        let opt = ActivityTypeOption.forType(act.activityType)
+                        RectangleMark(
+                            xStart: .value("Start", max(domainMin, act.startDate)),
+                            xEnd: .value("End", min(domainMax, act.endDate))
+                        )
+                        .foregroundStyle(Color.indigo.opacity(0.12))
+                        .annotation(position: .top, alignment: .center, spacing: 2) {
+                            Text("\(opt.emoji) \(act.title)")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(Color.indigo)
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.indigo.opacity(0.14)))
+                        }
+                    }
+
+                    if let rhr = hr.resting {
+                        RuleMark(y: .value("Resting HR", rhr))
+                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                            .foregroundStyle(Theme.textFaint.opacity(0.75))
+                            .annotation(position: .top, alignment: .trailing, spacing: 2) {
+                                Text("RHR \(rhr)")
+                                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(Theme.textMuted)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(Theme.surface.opacity(0.85)))
+                            }
+                    }
+
+                    ForEach(points) { pt in
+                        if (segmentCounts[pt.segment] ?? 0) >= 2 {
+                            AreaMark(
+                                x: .value("Time", pt.date),
+                                yStart: .value("Min", pt.min),
+                                yEnd: .value("Max", pt.max),
+                                series: .value("Segment", pt.segment)
+                            )
+                            .interpolationMethod(.monotone)
+                            .foregroundStyle(Theme.rose.opacity(0.14))
+
+                            LineMark(
+                                x: .value("Time", pt.date),
+                                y: .value("BPM", pt.bpm),
+                                series: .value("Segment", pt.segment)
+                            )
+                            .interpolationMethod(.monotone)
+                            .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                            .foregroundStyle(Theme.rose)
+                        } else {
+                            PointMark(x: .value("Time", pt.date), y: .value("BPM", pt.bpm))
+                                .symbolSize(28)
+                                .foregroundStyle(Theme.rose)
+                        }
+                    }
+
+                    if let sel = scrubbedPoint {
+                        RuleMark(x: .value("Scrub", sel.date))
+                            .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
+                            .foregroundStyle(Theme.rose.opacity(0.65))
+
+                        PointMark(x: .value("Scrub", sel.date), y: .value("Scrub BPM", sel.bpm))
+                            .symbolSize(130)
+                            .foregroundStyle(Theme.rose.opacity(0.22))
+
+                        PointMark(x: .value("Scrub", sel.date), y: .value("Scrub BPM", sel.bpm))
+                            .symbolSize(48)
+                            .foregroundStyle(Theme.rose)
+                    }
+                }
+                .chartXScale(domain: domainMin...domainMax)
+                .chartYScale(domain: yMin...max(yMin + 20, yMax))
+                .chartYAxis {
+                    AxisMarks(position: .leading, values: .automatic(desiredCount: 5)) {
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.7, dash: [3, 3]))
+                            .foregroundStyle(Theme.border)
+                        AxisValueLabel()
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(Theme.textMuted)
+                    }
+                }
+                .chartXAxis {
+                    AxisMarks(values: .automatic(desiredCount: 5)) {
+                        AxisValueLabel(format: .dateTime.hour().minute())
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(Theme.textMuted)
+                    }
+                }
+                .chartOverlay { proxy in
+                    GeometryReader { geo in
+                        Rectangle().fill(.clear).contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        guard let plotFrame = proxy.plotFrame else { return }
+                                        let frame = geo[plotFrame]
+                                        let xPos = min(max(0, value.location.x - frame.origin.x), frame.width)
+                                        if let date: Date = proxy.value(atX: xPos),
+                                           let nearest = points.min(by: { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }) {
+                                            if scrubbedPoint?.id != nearest.id {
+                                                scrubbedPoint = nearest
+                                                onScrubTick()
+                                            }
+                                        }
+                                    }
+                                    .onEnded { _ in
+                                        scrubbedPoint = nil
+                                    }
+                            )
+                    }
+                }
+                .frame(height: 265)
+
+                // Coverage & legend footer
+                HStack(spacing: 12) {
+                    if let first = points.first?.date, let last = points.last?.date {
+                        Text("\(first.formatted(date: .omitted, time: .shortened)) → \(last.formatted(date: .omitted, time: .shortened)) · \(points.count)m")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(Theme.textFaint)
+                    }
+                    Spacer()
+                    if hasSleepWindow && rangeFilter != .awake {
+                        HStack(spacing: 4) {
+                            Circle().fill(Theme.blue.opacity(0.5)).frame(width: 6, height: 6)
+                            Text("Sleep")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Theme.textFaint)
+                        }
+                    }
+                    if !visibleActivities.isEmpty {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color.indigo.opacity(0.6)).frame(width: 6, height: 6)
+                            Text("Workout")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Theme.textFaint)
+                        }
+                    }
+                }
+            } else {
+                Text("No heart rate readings in this window.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textMuted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 24)
+            }
+        }
+        .editorialCard()
+    }
+
+    private func vitalsBreakdownCard(_ hr: HeartRateSummary) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Daily Heart Rate Summary")
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer()
+                Text("\(hr.beatCount.formatted()) beats")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(Theme.textMuted)
+            }
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 14) {
+                statCell("Resting", hr.resting.map { "\($0)" } ?? "—", "bpm")
+                statCell("Awake Avg", hr.awakeAvg.map { "\($0)" } ?? "—", "bpm")
+                statCell("Sleep Avg", hr.sleepAvg.map { "\($0)" } ?? "—", "bpm")
+                statCell("Daily Avg", "\(hr.avg)", "bpm")
+                statCell("Lowest", "\(hr.min)", "bpm")
+                statCell("Peak", "\(hr.max)", "bpm")
+            }
+        }
+        .editorialCard()
+    }
+
+    private func hrZonesCard(_ b: DayStrainBreakdown) -> some View {
+        let z = b.hrZoneMinutes
+        let totalMin = max(1, z.z1 + z.z2 + z.z3 + z.z4 + z.z5)
+        let z2Lo = Int((zoneRhr + hrr * 0.50).rounded())
+        let z3Lo = Int((zoneRhr + hrr * 0.60).rounded())
+        let z4Lo = Int((zoneRhr + hrr * 0.70).rounded())
+        let z5Lo = Int((zoneRhr + hrr * 0.85).rounded())
+        let rows: [(String, String, Int, Color)] = [
+            ("Z5 VO2 Max", "\(z5Lo)+ bpm", z.z5, Theme.rose),
+            ("Z4 Threshold", "\(z4Lo)–\(z5Lo) bpm", z.z4, Color(red: 0.96, green: 0.35, blue: 0.25)),
+            ("Z3 Tempo", "\(z3Lo)–\(z4Lo) bpm", z.z3, Theme.amber),
+            ("Z2 Aerobic", "\(z2Lo)–\(z3Lo) bpm", z.z2, Theme.emerald),
+            ("Z1 Recovery", "<\(z2Lo) bpm", z.z1, Theme.textFaint),
+        ]
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Awake Cardio Zones")
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer()
+                Text("HRR · Max \(b.maxHrEst)")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(Theme.textMuted)
+            }
+
+            ForEach(rows, id: \.0) { name, range, mins, color in
+                let pct = Double(mins) / Double(totalMin)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(name)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text(range)
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(Theme.textFaint)
+                    }
+                    .frame(width: 96, alignment: .leading)
+
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Theme.surfaceSubtle)
+                            if mins > 0 {
+                                Capsule().fill(color)
+                                    .frame(width: max(6, geo.size.width * pct))
+                            }
+                        }
+                    }
+                    .frame(height: 8)
+
+                    Text("\(mins)m")
+                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(width: 42, alignment: .trailing)
+                }
+            }
+        }
+        .editorialCard()
+    }
+
+    private var hourlyBreakdownCard: some View {
+        let buckets = hourlyBuckets
+        let globalMin = Double(buckets.map(\.minBpm).min() ?? 45)
+        let globalMax = Double(max(Int(globalMin) + 20, buckets.map(\.maxBpm).max() ?? 140))
+        let span = max(1.0, globalMax - globalMin)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Hourly Range")
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer()
+                Text("Tap hour to inspect peak")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textFaint)
+            }
+
+            VStack(spacing: 9) {
+                ForEach(buckets) { bucket in
+                    let startFrac = max(0, min(1, (Double(bucket.minBpm) - globalMin) / span))
+                    let endFrac = max(startFrac, min(1, (Double(bucket.maxBpm) - globalMin) / span))
+                    let avgFrac = max(0, min(1, (Double(bucket.avgBpm) - globalMin) / span))
+                    let barColor = bucket.isSleepHour ? Theme.blue : Theme.rose
+
+                    Button {
+                        scrubbedPoint = bucket.peakPoint
+                        onScrubTick()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(bucket.hourDate.formatted(.dateTime.hour()))
+                                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(Theme.textMuted)
+                                .frame(width: 42, alignment: .leading)
+
+                            GeometryReader { geo in
+                                let w = geo.size.width
+                                let x0 = w * startFrac
+                                let barW = max(6, w * (endFrac - startFrac))
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Theme.surfaceSubtle)
+                                        .frame(height: 6)
+
+                                    Capsule()
+                                        .fill(barColor.opacity(0.32))
+                                        .frame(width: barW, height: 6)
+                                        .offset(x: x0)
+
+                                    Circle()
+                                        .fill(barColor)
+                                        .frame(width: 8, height: 8)
+                                        .offset(x: max(0, min(w - 8, w * avgFrac - 4)))
+                                }
+                                .frame(maxHeight: .infinity, alignment: .center)
+                            }
+                            .frame(height: 14)
+
+                            Text("\(bucket.minBpm)–\(bucket.maxBpm)")
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(Theme.textPrimary)
+                                .frame(width: 56, alignment: .trailing)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .editorialCard()
+    }
+
+    private func statCell(_ title: String, _ value: String, _ unit: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.textMuted)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(value)
+                    .font(.system(size: 19, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(Theme.textPrimary)
+                if value != "—" {
+                    Text(unit)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.textFaint)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Customize Dashboard Layout Sheet
 
 struct CustomizeLayoutSheet: View {

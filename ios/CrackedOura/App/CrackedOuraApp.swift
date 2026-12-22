@@ -19,6 +19,8 @@ struct CrackedOuraApp: App {
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 Self.scheduleBackgroundRefresh()
+            } else if phase == .active {
+                Self.store.send(.sceneBecameActive)
             }
         }
         .backgroundTask(.appRefresh(Self.bgRefreshIdentifier)) {

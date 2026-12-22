@@ -86,6 +86,7 @@ public struct AppFeature {
     public enum Action: BindableAction, Equatable {
         case binding(BindingAction<State>)
         case onAppear
+        case sceneBecameActive
         case pullToRefresh
         case triggerBLESync
         case fetchCloudState(String?)
@@ -116,6 +117,7 @@ public struct AppFeature {
             switch (lhs, rhs) {
             case (.binding(let a), .binding(let b)): return a == b
             case (.onAppear, .onAppear),
+                 (.sceneBecameActive, .sceneBecameActive),
                  (.pullToRefresh, .pullToRefresh),
                  (.triggerBLESync, .triggerBLESync),
                  (.previousDay, .previousDay),
@@ -174,6 +176,19 @@ public struct AppFeature {
                         await send(.liveActivityStateChecked(running))
                     }
                 )
+
+            case .sceneBecameActive:
+                let now = Date()
+                let currentTodayKey = DateFormatter.dayKey.string(from: now)
+                let wasViewingPreviousToday = state.selectedDateKey == state.todayKey
+                if currentTodayKey != state.todayKey {
+                    state.todayKey = currentTodayKey
+                    if wasViewingPreviousToday {
+                        state.selectedDate = now
+                        return .send(.fetchCloudState(currentTodayKey))
+                    }
+                }
+                return .none
 
             case .pullToRefresh:
                 return .merge(
